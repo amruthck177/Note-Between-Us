@@ -31,22 +31,17 @@ npm install
 Copy-Item .env.example .env
 ```
 
-Choose an administrator email and password. Put the email in `ADMIN_EMAIL` in `.env`. Generate a password hash in PowerShell:
+Choose an administrator email and a unique password of at least 12 characters. Put the email in `ADMIN_EMAIL` in the private environment file. Generate a password hash in PowerShell without putting the password in shell history:
 
 ```powershell
-$AdminPassword = Read-Host "Choose an admin password"
-$AdminHash = $AdminPassword | node server/create-admin-hash.js
-$AdminHash
+$AdminPassword = Read-Host -AsSecureString "New administrator password"
+[System.Net.NetworkCredential]::new('', $AdminPassword).Password | node server/create-admin-hash.js
+Remove-Variable AdminPassword
 ```
 
-Copy the displayed `salt:hash` into `ADMIN_PASSWORD_HASH` in `.env`. The password itself is not stored by the app. Restart the server after changing `.env`.
+Copy the resulting `salt:hash` value into `ADMIN_PASSWORD_HASH` in the local `.env` or deployment environment. Do not commit the environment file. Restart the server after changing credentials. An email and valid hash are required; no default or plaintext credential is accepted.
 
-### Configured local administrator
-
-- Email: `admin@inuguration.local`
-- Password: `uf1ZWWqiGcIdK6QvF3-V6kkC-nzbf_ik`
-
-Keep this local credential private and out of public commits.
+**Migration:** Rotate the former default administrator password anywhere it was used, including on a deployed instance. Remove `ADMIN_PASSWORD` from the environment. Earlier administrator sessions are deliberately invalidated by the new hash-bound session lookup. Public Git history may retain previously committed credentials; removing them from the current source does not make those credentials safe to reuse. No database deletion is required.
 
 ## Run the app
 
@@ -97,3 +92,4 @@ npm run build
 ```
 
 The API integration test uses an isolated temporary database and test-only records. It does not modify the real Google Sheet.
+

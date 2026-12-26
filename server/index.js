@@ -4,15 +4,14 @@ import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import XLSX from 'xlsx';
 import { db } from './db.js';
-import { randomBytes, createHash } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import { readAdminConfig, verifyAdminCredentials, digestAdminToken, parseAdminCookie } from './admin-auth.js';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(here, '..');
-const HARDCODED_ADMIN_EMAIL = 'admin@yit';
-const HARDCODED_ADMIN_PASSWORD = '123@231';
 const distPath = resolve(projectRoot, 'dist');
 const port = Number(process.env.PORT || 4174);
 const host = process.env.HOST || '127.0.0.1';
@@ -128,31 +127,26 @@ function validateStudent(payload = {}) {
 }
 
 const now = () => new Date().toISOString();
-const tokenDigest = (token) => createHash('sha256').update(token).digest('hex');
-function parseCookie(req, name) {
-  const entry = (req.headers.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith(`${name}=`));
-  return entry ? decodeURIComponent(entry.slice(name.length + 1)) : '';
-}
-
-const inMemoryAdminSessions = new Map();
+const COOKIE_NAME = 'inuguration_admin';
+const SESSION_MS = 8 * 60 * 60 * 1000;
+const cookieOptions = () => ({
+  httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict', path: '/',
+});
 
 async function requireAdmin(req, res, next) {
-  const token = parseCookie(req, 'inuguration_admin');
+  const token = parseAdminCookie(req.headers.cookie);
   if (!token) return res.status(401).json({ error: 'Admin sign-in required.' });
-  const hash = tokenDigest(token);
-  const memSession = inMemoryAdminSessions.get(hash);
-  if (memSession && memSession.expiresAt >= Date.now()) {
-    req.admin = { email: memSession.email };
-    return next();
-  }
+  const config = readAdminConfig();
+  if (!config) return res.status(503).json({ error: 'Administrator sign-in is not configured.' });
+  const hash = digestAdminToken(config, token);
   try {
-    const session = await (await db.prepare('SELECT email, expires_at FROM admin_sessions WHERE token_hash = ?')).get(hash);
-    if (session && Number(session.expires_at) >= Date.now()) {
-      req.admin = { email: session.email };
+    const session = await db.prepare('SELECT email, expires_at FROM admin_sessions WHERE token_hash = ?').get(hash);
+    if (session && session.email === config.email && Number(session.expires_at) > Date.now()) {
+      req.admin = { email: config.email };
       return next();
     }
-  } catch (err) {
-    console.warn('Session DB check warning:', err.message);
+  } catch {
+    return res.status(503).json({ error: 'Admin session verification is temporarily unavailable.' });
   }
   return res.status(401).json({ error: 'Admin session expired or invalid.' });
 }
@@ -192,42 +186,36 @@ app.post('/api/submissions', submissionLimiter, async (req, res) => {
 
 app.post('/api/admin/session', loginLimiter, async (req, res) => {
   try {
-    const email = cleanText(req.body?.email, 254).toLowerCase();
-    const password = String(req.body?.password || '');
-    const expectedEmail = String(process.env.ADMIN_EMAIL || HARDCODED_ADMIN_EMAIL).toLowerCase();
-    const expectedPassword = String(process.env.ADMIN_PASSWORD || HARDCODED_ADMIN_PASSWORD);
-
-    if (!email || !password || email !== expectedEmail || password !== expectedPassword) {
+    const config = readAdminConfig();
+    if (!config) return res.status(503).json({ error: 'Administrator sign-in is not configured.' });
+    if (!(await verifyAdminCredentials(config, req.body?.email, req.body?.password))) {
       return res.status(401).json({ error: 'Email or password is incorrect.' });
     }
     const token = randomBytes(32).toString('base64url');
-    const expiresAt = Date.now() + 8 * 60 * 60 * 1000;
-    const hash = tokenDigest(token);
-    inMemoryAdminSessions.set(hash, { email: expectedEmail, expiresAt });
+    const expiresAt = Date.now() + SESSION_MS;
+    const hash = digestAdminToken(config, token);
     try {
-      await db.prepare('INSERT INTO admin_sessions (token_hash, email, expires_at) VALUES (?, ?, ?)').run(hash, expectedEmail, expiresAt);
-    } catch (dbErr) {
-      console.warn('Session DB warning:', dbErr.message);
+      await db.prepare('INSERT INTO admin_sessions (token_hash, email, expires_at) VALUES (?, ?, ?)').run(hash, config.email, expiresAt);
+    } catch {
+      return res.status(503).json({ error: 'Admin session storage is temporarily unavailable.' });
     }
-    res.cookie('inuguration_admin', token, { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict', maxAge: 8 * 60 * 60 * 1000, path: '/' });
-    res.json({ ok: true, email: expectedEmail, expiresAt });
-  } catch (err) {
-    console.error('Login error:', err);
-    res.status(500).json({ error: 'Login could not be completed.' });
+    res.cookie(COOKIE_NAME, token, { ...cookieOptions(), maxAge: SESSION_MS });
+    return res.json({ ok: true, email: config.email, expiresAt });
+  } catch {
+    return res.status(500).json({ error: 'Login could not be completed.' });
   }
 });
 app.get('/api/admin/session', requireAdmin, (req, res) => res.json({ authenticated: true, email: req.admin.email }));
 app.delete('/api/admin/session', requireAdmin, async (req, res) => {
-  const token = parseCookie(req, 'inuguration_admin');
-  if (token) {
-    const hash = tokenDigest(token);
-    inMemoryAdminSessions.delete(hash);
-    try {
-      await db.prepare('DELETE FROM admin_sessions WHERE token_hash = ?').run(hash);
-    } catch { }
+  const config = readAdminConfig();
+  const token = parseAdminCookie(req.headers.cookie);
+  try {
+    await db.prepare('DELETE FROM admin_sessions WHERE token_hash = ?').run(digestAdminToken(config, token));
+  } catch {
+    return res.status(503).json({ error: 'Admin session could not be revoked. Please retry sign-out.' });
   }
-  res.clearCookie('inuguration_admin', { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict', path: '/' });
-  res.json({ ok: true });
+  res.clearCookie(COOKIE_NAME, cookieOptions());
+  return res.json({ ok: true });
 });
 
 function filtersFrom(req) {

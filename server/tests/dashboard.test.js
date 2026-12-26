@@ -15,7 +15,7 @@ test('student submission and protected admin workflows', async (t) => {
   mkdirSync(resolve(root, 'data'), { recursive: true });
   const server = spawn(process.execPath, ['server/index.js'], {
     cwd: root,
-    env: { ...process.env, NODE_ENV: 'test', PORT: String(port), APP_ORIGIN: origin, DB_PATH: dbFile, ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD: password, GOOGLE_SHEET_ID: '', GOOGLE_SERVICE_ACCOUNT_JSON: '' },
+    env: { ...process.env, NODE_ENV: 'test', PORT: String(port), APP_ORIGIN: origin, DB_PATH: dbFile, ADMIN_EMAIL: 'admin@test.local', ADMIN_PASSWORD_HASH: `abcdef0123456789abcdef0123456789:${scryptSync(password, 'abcdef0123456789abcdef0123456789', 64).toString('hex')}`, ADMIN_PASSWORD: '', TURSO_DATABASE_URL: '', TURSO_AUTH_TOKEN: '', VERCEL: '', GOOGLE_SHEET_ID: '', GOOGLE_SERVICE_ACCOUNT_JSON: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverOutput = '';
@@ -111,3 +111,4 @@ test('student submission and protected admin workflows', async (t) => {
   assert.equal((await adminRequest('/api/admin/session', { method: 'DELETE' })).status, 200);
   assert.equal((await adminRequest('/api/admin/stats')).status, 401, 'sign-out revokes the admin session');
 });
+

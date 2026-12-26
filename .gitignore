@@ -16,3 +16,7 @@ data/
 *.sqlite-wal
 
 .vercel
+*.backup
+*.backup.*
+.env.*
+!.env.example
